@@ -15,6 +15,7 @@ import {
   gfmInlineSupport,
   type GfmInlineSupport,
 } from '../inline/gfm-support.js'
+import { registerInlineCustomFlag } from './builtin-rules.js'
 
 /**
  * Inline regex patterns
@@ -100,32 +101,175 @@ interface LinkScan {
 
 // Inputs without indexed syntax only read these empty indexes. No source text
 // or returned tokens are retained here. Destination caching requires a matched
-// bracket, which always selects a fresh scan instead.
-const EMPTY_LINK_SCAN: LinkScan = {
-  closingBrackets: [],
+// bracket, which always selects a fresh scan instead. Its arrays are frozen so
+// accidental array writes fail loudly in strict mode.
+const FROZEN_EMPTY_NUMBERS = Object.freeze([]) as unknown as number[]
+const EMPTY_LINK_SCAN: LinkScan = Object.freeze({
+  closingBrackets: FROZEN_EMPTY_NUMBERS,
   matchingBrackets: new Map(),
-  openingAngles: [],
-  closingAngles: [],
-  whitespaces: [],
-  doubleQuotes: [],
-  singleQuotes: [],
+  openingAngles: FROZEN_EMPTY_NUMBERS,
+  closingAngles: FROZEN_EMPTY_NUMBERS,
+  whitespaces: FROZEN_EMPTY_NUMBERS,
+  doubleQuotes: FROZEN_EMPTY_NUMBERS,
+  singleQuotes: FROZEN_EMPTY_NUMBERS,
   matchingParentheses: new Map(),
   parenthesisBalance: new Int32Array(0),
   destinations: new Map(),
-  tildeClosers: [[], [], []],
+  tildeClosers: Object.freeze([FROZEN_EMPTY_NUMBERS, FROZEN_EMPTY_NUMBERS, FROZEN_EMPTY_NUMBERS]) as unknown as number[][],
   emailLinks: new Map(),
-  emailStarts: [],
-  backtickRuns: [],
+  emailStarts: FROZEN_EMPTY_NUMBERS,
+  backtickRuns: Object.freeze([]) as unknown as DelimiterRun[],
   backtickClosers: new Map(),
-  htmlClosingAngles: [],
-  htmlComments: [],
-  htmlInstructions: [],
-  htmlCdata: [],
-  lineBreaks: [],
+  htmlClosingAngles: FROZEN_EMPTY_NUMBERS,
+  htmlComments: FROZEN_EMPTY_NUMBERS,
+  htmlInstructions: FROZEN_EMPTY_NUMBERS,
+  htmlCdata: FROZEN_EMPTY_NUMBERS,
+  lineBreaks: FROZEN_EMPTY_NUMBERS,
   lastNonWhitespace: -1,
+})
+
+const EMPTY_REFERENCES: ReadonlyMap<string, LinkReference> = /* @__PURE__ */ new Map()
+
+// Stop characters for plain text runs: \n ! * < [ \ _ ` ~
+const PLAIN_TEXT_STOP = /* @__PURE__ */ (() => {
+  const table = new Uint8Array(128)
+  table[10] = 1  // \n
+  table[33] = 1  // !
+  table[42] = 1  // *
+  table[60] = 1  // <
+  table[91] = 1  // [
+  table[92] = 1  // \
+  table[95] = 1  // _
+  table[96] = 1  // `
+  table[126] = 1 // ~
+  return table
+})()
+
+// Same table plus `2` for GFM autolink start candidates (h/H, f/F, w/W)
+const PLAIN_TEXT_STOP_GFM = /* @__PURE__ */ (() => {
+  const table = PLAIN_TEXT_STOP.slice()
+  table[70] = 2  // F
+  table[72] = 2  // H
+  table[87] = 2  // W
+  table[102] = 2 // f
+  table[104] = 2 // h
+  table[119] = 2 // w
+  return table
+})()
+
+function startsWithAutolinkPrefix(source: string, index: number, limit: number): boolean {
+  const c0 = source.charCodeAt(index) | 32
+  if (c0 === 104) { // h -> http:// or https://
+    if (index + 7 > limit) return false
+    if (
+      (source.charCodeAt(index + 1) | 32) !== 116
+      || (source.charCodeAt(index + 2) | 32) !== 116
+      || (source.charCodeAt(index + 3) | 32) !== 112
+    ) {
+      return false
+    }
+    const c4 = source.charCodeAt(index + 4)
+    if (c4 === 58) { // :
+      return source.charCodeAt(index + 5) === 47 && source.charCodeAt(index + 6) === 47
+    }
+    return (c4 | 32) === 115
+      && index + 8 <= limit
+      && source.charCodeAt(index + 5) === 58
+      && source.charCodeAt(index + 6) === 47
+      && source.charCodeAt(index + 7) === 47
+  }
+  if (c0 === 119) { // w -> www.
+    return index + 4 <= limit
+      && (source.charCodeAt(index + 1) | 32) === 119
+      && (source.charCodeAt(index + 2) | 32) === 119
+      && source.charCodeAt(index + 3) === 46
+  }
+  if (c0 === 102) { // f -> ftp://
+    return index + 6 <= limit
+      && (source.charCodeAt(index + 1) | 32) === 116
+      && (source.charCodeAt(index + 2) | 32) === 112
+      && source.charCodeAt(index + 3) === 58
+      && source.charCodeAt(index + 4) === 47
+      && source.charCodeAt(index + 5) === 47
+  }
+  return false
 }
 
-const INDEXED_INLINE_SYNTAX = /[`\[\]<~\n]/
+function scanPlainTextEnd(
+  source: string,
+  start: number,
+  limit: number,
+  checkGfmAutolink: boolean
+): number {
+  let i = start
+  if (!checkGfmAutolink) {
+    while (i < limit) {
+      const c = source.charCodeAt(i)
+      if (c < 128 && PLAIN_TEXT_STOP[c] !== 0) break
+      i++
+    }
+    return i
+  }
+  while (i < limit) {
+    const c = source.charCodeAt(i)
+    if (c < 128) {
+      const kind = PLAIN_TEXT_STOP_GFM[c]
+      if (kind !== 0) {
+        if (kind === 1) break
+        const nextLower = source.charCodeAt(i + 1) | 32
+        if ((nextLower === 116 || nextLower === 119) && startsWithAutolinkPrefix(source, i, limit)) {
+          break
+        }
+      }
+    }
+    i++
+  }
+  return i
+}
+
+// Bitflags for indexed syntax pre-scan
+const HAS_BACKTICK = 1
+const HAS_BRACKET = 2
+const HAS_ANGLE = 4
+const HAS_TILDE = 8
+const HAS_NEWLINE = 16
+const HAS_AT = 32
+
+const INDEXED_SYNTAX_TABLE = /* @__PURE__ */ (() => {
+  const table = new Uint8Array(128)
+  table[96] = HAS_BACKTICK // `
+  table[91] = HAS_BRACKET  // [
+  table[93] = HAS_BRACKET  // ]
+  table[60] = HAS_ANGLE    // <
+  table[126] = HAS_TILDE   // ~
+  table[10] = HAS_NEWLINE  // \n
+  table[64] = HAS_AT       // @
+  return table
+})()
+
+function scanIndexedSyntaxFlags(src: string): number {
+  let flags = 0
+  const len = src.length
+  let i = 0
+  const unrolled = len - 3
+  while (i < unrolled) {
+    const c0 = src.charCodeAt(i)
+    const c1 = src.charCodeAt(i + 1)
+    const c2 = src.charCodeAt(i + 2)
+    const c3 = src.charCodeAt(i + 3)
+    if (c0 < 128) flags |= INDEXED_SYNTAX_TABLE[c0]
+    if (c1 < 128) flags |= INDEXED_SYNTAX_TABLE[c1]
+    if (c2 < 128) flags |= INDEXED_SYNTAX_TABLE[c2]
+    if (c3 < 128) flags |= INDEXED_SYNTAX_TABLE[c3]
+    i += 4
+  }
+  while (i < len) {
+    const c = src.charCodeAt(i)
+    if (c < 128) flags |= INDEXED_SYNTAX_TABLE[c]
+    i++
+  }
+  return flags
+}
 
 interface ResolvedInlineRule {
   rule: InlineRule
@@ -160,6 +304,8 @@ export class InlineTokenizerBase {
   private customCharMap: Map<number, ResolvedInlineRule[]>
   /** Custom inline rules without trigger chars (checked as fallback) */
   private customGeneralRules: ResolvedInlineRule[]
+  /** Whether any custom inline rules are registered */
+  private readonly hasCustomRules: boolean
   /** Text pattern adapted for custom rule trigger chars */
   private textPattern: RegExp
   /** Inline tokenizer options */
@@ -217,6 +363,9 @@ export class InlineTokenizerBase {
       }
     }
 
+    this.hasCustomRules = this.customCharMap.size > 0 || this.customGeneralRules.length > 0
+    registerInlineCustomFlag(this, this.hasCustomRules)
+
     const extra = [...triggerCharSet].map(code => `\\u${code.toString(16).padStart(4, '0')}`).join('')
     this.textPattern = this.gfmSupport
       ? this.gfmSupport.textPattern(extra, hasGeneralRules)
@@ -234,9 +383,14 @@ export class InlineTokenizerBase {
    */
   tokenize(
     src: string,
-    references: ReadonlyMap<string, LinkReference> = new Map(),
+    references: ReadonlyMap<string, LinkReference> = EMPTY_REFERENCES,
     tokenBudget?: TokenBudget
   ): InlineToken[] {
+    if (!this.hasCustomRules && !this.document) {
+      return this.tokenizeInternal(src, references, 0, {
+        remaining: Math.max(MIN_INLINE_WORK_BUDGET, src.length * 2),
+      }, tokenBudget)
+    }
     const outer = this.document
     this.document = outer ?? createInlineDocument(tokenBudget, this.inlineOptions.maxOutputLength)
     try {
@@ -278,9 +432,13 @@ export class InlineTokenizerBase {
 
     // A complete plain-text match needs no delimiter or link indexes. Custom
     // rules still run through normal priority dispatch, even without triggers.
-    if (src && this.customCharMap.size === 0 && this.customGeneralRules.length === 0) {
-      const plain = this.textPattern.exec(src)
-      if (plain?.[0].length === src.length && !(this.gfmSupport && src.includes('@'))) {
+    const noCustom = !this.hasCustomRules
+    const hasGfm = this.gfmSupport !== undefined
+    const checkGfmAutolinks = allowExtendedAutolinks && hasGfm
+    let initialPlainEnd = 0
+    if (src && noCustom) {
+      initialPlainEnd = scanPlainTextEnd(src, 0, src.length, checkGfmAutolinks)
+      if (initialPlainEnd === src.length && !(checkGfmAutolinks && src.includes('@'))) {
         consumeTokenBudget(tokenBudget)
         return [{ type: 'text', raw: src, text: decodeEntities(src) }]
       }
@@ -289,17 +447,176 @@ export class InlineTokenizerBase {
     const tokens: InlineToken[] = []
     const delimiters: EmphasisDelimiter[] = []
     const linkScan = this.createLinkScan(src, allowExtendedAutolinks)
+    const srcLen = src.length
     let cursor = 0
-    let previousChar = ''
     let fallbackTextIndex = -1
 
-    while (cursor < src.length) {
+    if (noCustom) {
+      const gfm = this.gfmSupport
+      const hasEmailLinks = allowExtendedAutolinks && linkScan.emailLinks.size > 0
+      const hasEmailStarts = linkScan.emailStarts.length > 0
+      while (cursor < srcLen) {
+        const char = src.charCodeAt(cursor)
+
+        // Fast inline plain text run without allocating a wrapper result object
+        if (
+          (char >= 128 || PLAIN_TEXT_STOP[char] === 0)
+          && !(hasEmailLinks && linkScan.emailLinks.has(cursor))
+          && !(char === 32 && src.charCodeAt(cursor + 1) === 32)
+          && !(
+            allowExtendedAutolinks
+            && gfm
+            && (char === 104 || char === 119 || char === 102 || char === 72 || char === 87 || char === 70)
+            && startsWithAutolinkPrefix(src, cursor, srcLen)
+          )
+        ) {
+          let limit = srcLen
+          if (hasEmailStarts) {
+            const nextEmail = this.findPosition(linkScan.emailStarts, cursor + 1)
+            if (nextEmail >= 0) limit = nextEmail
+          }
+          const end = cursor === 0 && initialPlainEnd > 0
+            ? (initialPlainEnd < limit ? initialPlainEnd : limit)
+            : scanPlainTextEnd(src, cursor, limit, checkGfmAutolinks)
+          if (end > cursor) {
+            const raw = cursor === 0 && end === srcLen ? src : src.slice(cursor, end)
+            const text = decodeEntities(raw)
+            const previous = fallbackTextIndex >= 0 ? tokens[fallbackTextIndex] : undefined
+            if (fallbackTextIndex === tokens.length - 1 && previous?.type === 'text') {
+              previous.raw += raw
+              previous.text += text
+            } else {
+              consumeTokenBudget(tokenBudget)
+              tokens.push({ type: 'text', raw, text })
+            }
+            fallbackTextIndex = tokens.length - 1
+            cursor = end
+            continue
+          }
+        }
+
+        // Fast inline emphasis delimiter run without wrapper object
+        if ((char === 42 || char === 95) && !(hasEmailLinks && linkScan.emailLinks.has(cursor))) {
+          let end = cursor + 1
+          while (src.charCodeAt(end) === char) end++
+          const raw = src.slice(cursor, end)
+          const flags = delimiterFlags(src, cursor, raw.length)
+          consumeTokenBudget(tokenBudget)
+          delimiters.push({
+            index: tokens.length,
+            start: cursor,
+            length: raw.length,
+            char: char === 42 ? '*' : '_',
+            open: flags.open,
+            close: flags.close,
+          })
+          tokens.push({ type: 'text', raw, text: raw })
+          fallbackTextIndex = -1
+          cursor = end
+          continue
+        }
+
+        // Before tokenizing at a line break, which a hard break would discard
+        // without returning what the token was charged.
+        if (char === 10) {
+          const previous = tokens.length > 0 ? tokens[tokens.length - 1] : undefined
+          if (previous?.type === 'text') {
+            let start = previous.raw.length
+            while (start > 0 && (previous.raw.charCodeAt(start - 1) === 32 || previous.raw.charCodeAt(start - 1) === 9)) start--
+            if (start < previous.raw.length) {
+              const spaceLen = previous.raw.length - start
+              let allSpaces = spaceLen >= 2
+              if (allSpaces) {
+                for (let s = start; s < previous.raw.length; s++) {
+                  if (previous.raw.charCodeAt(s) !== 32) { allSpaces = false; break }
+                }
+              }
+              const spaces = previous.raw.slice(start)
+              previous.raw = previous.raw.slice(0, start)
+              previous.text = previous.text.slice(0, previous.text.length - spaceLen)
+              if (allSpaces) {
+                consumeTokenBudget(tokenBudget)
+                tokens.push({ type: 'br', raw: spaces + '\n' })
+                cursor++; fallbackTextIndex = -1; continue
+              }
+            }
+          }
+        }
+
+        const token = this.tokenizeAtFast(
+          src,
+          cursor,
+          char,
+          references,
+          linkScan,
+          depth,
+          workBudget,
+          tokenBudget,
+          allowExtendedAutolinks
+        )
+        if (token) {
+          const plain = token.token.type === 'text' && !token.delimiter && token.raw.indexOf('\n') === -1
+          const previous = fallbackTextIndex >= 0 ? tokens[fallbackTextIndex] : undefined
+          if (
+            plain && token.token.type === 'text'
+            && fallbackTextIndex === tokens.length - 1 && previous?.type === 'text'
+          ) {
+            previous.raw += token.token.raw
+            previous.text += token.token.text
+          } else {
+            consumeTokenBudget(tokenBudget)
+            if (token.delimiter) delimiters.push({ ...token.delimiter, index: tokens.length })
+            tokens.push(token.token)
+          }
+          fallbackTextIndex = plain ? tokens.length - 1 : -1
+          cursor += token.raw.length
+        } else {
+          if (
+            char === 91
+            && this.findPosition(linkScan.closingBrackets, cursor + 1) === -1
+          ) {
+            let end = cursor + 1
+            while (src.charCodeAt(end) === 91) end++
+            const raw = src.slice(cursor, end)
+            consumeTokenBudget(tokenBudget)
+            tokens.push({ type: 'text', raw, text: raw })
+            fallbackTextIndex = tokens.length - 1
+            cursor = end
+            continue
+          }
+
+          if (char === 33 || char === 60) {
+            let end = cursor + 1
+            while (src.charCodeAt(end) === char) end++
+            const preserveLast = (
+              (char === 33 && src.charCodeAt(end) === 91)
+              || (char === 60 && end < srcLen)
+            )
+            if (preserveLast) end--
+            if (end > cursor) {
+              const raw = src.slice(cursor, end)
+              fallbackTextIndex = this.appendFallbackText(tokens, fallbackTextIndex, raw, tokenBudget)
+              cursor = end
+              continue
+            }
+          }
+
+          fallbackTextIndex = this.appendFallbackText(tokens, fallbackTextIndex, src[cursor], tokenBudget)
+          if (char === 10) fallbackTextIndex = -1
+          cursor++
+        }
+      }
+
+      return resolveEmphasis(tokens, delimiters, src, tokenBudget, HARD_MAX_INLINE_NESTING_DEPTH - depth, undefined)
+    }
+
+    while (cursor < srcLen) {
       const char = src.charCodeAt(cursor)
 
       // Before tokenizing at a line break, which a hard break would discard
       // without returning what the token was charged.
       if (char === 10) {
-        const previous = tokens.at(-1)
+        const previous = tokens.length > 0 ? tokens[tokens.length - 1] : undefined
         if (previous?.type === 'text') {
           // Scanned from the end, so a long piece of text costs only its
           // trailing spaces.
@@ -312,13 +629,15 @@ export class InlineTokenizerBase {
             trimmed.raw = previous.raw.slice(0, -spaces.length)
             trimmed.text = previous.text.slice(0, -spaces.length)
             // A rule's token with children is released by its measure.
-            const measure = 'tokens' in previous ? this.document!.measures.get(previous) : undefined
-            if (measure) this.document!.measures.set(trimmed, measure)
+            if ('tokens' in previous) {
+              const measure = this.document!.measures.get(previous)
+              if (measure) this.document!.measures.set(trimmed, measure)
+            }
             tokens[tokens.length - 1] = trimmed
-            if (/^ {2,}$/.test(spaces)) {
+            if (spaces.length >= 2 && /^ {2,}$/.test(spaces)) {
               consumeTokenBudget(tokenBudget)
               tokens.push({ type: 'br', raw: spaces + '\n' })
-              previousChar = '\n'; cursor++; fallbackTextIndex = -1; continue
+              cursor++; fallbackTextIndex = -1; continue
             }
           }
         }
@@ -328,7 +647,6 @@ export class InlineTokenizerBase {
         cursor,
         char,
         references,
-        previousChar,
         linkScan,
         depth,
         workBudget,
@@ -342,8 +660,8 @@ export class InlineTokenizerBase {
         // Text holding a line break stays apart, for the same reason as the
         // line break below.
         const plain = token.token.type === 'text' && !token.delimiter && !token.custom
-          && !token.raw.includes('\n')
-        const previous = tokens[fallbackTextIndex]
+          && token.raw.indexOf('\n') === -1
+        const previous = fallbackTextIndex >= 0 ? tokens[fallbackTextIndex] : undefined
         if (
           plain && token.token.type === 'text'
           && fallbackTextIndex === tokens.length - 1 && previous?.type === 'text'
@@ -356,52 +674,8 @@ export class InlineTokenizerBase {
           tokens.push(token.token)
         }
         fallbackTextIndex = plain ? tokens.length - 1 : -1
-        previousChar = token.raw.at(-1) ?? previousChar
         cursor += token.raw.length
       } else {
-        if (
-          char === 91
-          && this.customCharMap.size === 0
-          && this.customGeneralRules.length === 0
-          && this.findPosition(linkScan.closingBrackets, cursor + 1) === -1
-        ) {
-          let end = cursor + 1
-          while (src.charCodeAt(end) === 91) end++
-          const raw = src.slice(cursor, end)
-          consumeTokenBudget(tokenBudget)
-          tokens.push({ type: 'text', raw, text: raw })
-          fallbackTextIndex = tokens.length - 1
-          previousChar = '['
-          cursor = end
-          continue
-        }
-
-        if (
-          (char === 33 || char === 60)
-          && this.customCharMap.size === 0
-          && this.customGeneralRules.length === 0
-        ) {
-          let end = cursor + 1
-          while (src.charCodeAt(end) === char) end++
-          const preserveLast = (
-            (char === 33 && src.charCodeAt(end) === 91)
-            || (char === 60 && end < src.length)
-          )
-          if (preserveLast) end--
-          if (end > cursor) {
-            const raw = src.slice(cursor, end)
-            fallbackTextIndex = this.appendFallbackText(
-              tokens,
-              fallbackTextIndex,
-              raw,
-              tokenBudget
-            )
-            previousChar = raw.at(-1) ?? previousChar
-            cursor = end
-            continue
-          }
-        }
-
         fallbackTextIndex = this.appendFallbackText(
           tokens,
           fallbackTextIndex,
@@ -412,7 +686,6 @@ export class InlineTokenizerBase {
         // at the next break, and trimming a piece that grew across lines
         // would copy it at every line.
         if (char === 10) fallbackTextIndex = -1
-        previousChar = src[cursor]
         cursor++
       }
     }
@@ -451,12 +724,109 @@ export class InlineTokenizerBase {
     return position === 'before' ? target + 1 : target - 1
   }
 
+  /** Zero-closure dispatch when no custom inline rules are registered. */
+  private tokenizeAtFast(
+    source: string,
+    cursor: number,
+    char: number,
+    references: ReadonlyMap<string, LinkReference>,
+    linkScan: LinkScan,
+    depth: number,
+    workBudget: InlineWorkBudget,
+    tokenBudget?: TokenBudget,
+    allowExtendedAutolinks = true
+  ): InlineResult | null {
+    if (allowExtendedAutolinks && linkScan.emailLinks.size > 0) {
+      const emailEnd = linkScan.emailLinks.get(cursor)
+      if (emailEnd !== undefined) {
+        consumeTokenBudget(tokenBudget)
+        return this.gfmSupport!.emailLink(source, cursor, emailEnd)
+      }
+    }
+
+    if (char === 92) { // '\'
+      return this.tokenizeEscape(source.slice(cursor))
+    }
+    if (char === 96) { // '`'
+      return this.tokenizeCode(source, cursor, linkScan)
+    }
+    if (char === 42 || char === 95) { // '*' or '_'
+      let end = cursor + 1
+      while (source.charCodeAt(end) === char) end++
+      const raw = source.slice(cursor, end)
+      return {
+        token: { type: 'text', raw, text: raw },
+        raw,
+        delimiter: {
+          start: cursor,
+          length: raw.length,
+          char: char === 42 ? '*' : '_',
+          ...delimiterFlags(source, cursor, raw.length),
+        },
+      }
+    }
+    if (char === 126 && this.gfmSupport) { // '~'
+      return this.gfmSupport.tokenizeDelete(source, cursor, linkScan.tildeClosers,
+        text => this.tokenizeInternal(text, references, depth + 1, workBudget, tokenBudget, allowExtendedAutolinks))
+    }
+    if (char === 33 || char === 91) { // '!' or '['
+      return this.tokenizeLink(source, cursor, references, linkScan, depth, workBudget, tokenBudget)
+    }
+    if (char === 60) { // '<'
+      const angle = this.tokenizeAngleAutolink(source.slice(cursor), tokenBudget)
+      if (angle) return angle
+      if (this.inlineOptions.allowHtml) {
+        return this.tokenizeHtml(source, cursor, linkScan)
+      }
+      return null
+    }
+    if (
+      (char === 32 && source.charCodeAt(cursor + 1) === 32)
+      || (char === 10 && this.inlineOptions.breaks)
+    ) {
+      const br = this.tokenizeBr(source, cursor, linkScan)
+      if (br) return br
+    }
+
+    const gfm = this.gfmSupport
+    if (
+      allowExtendedAutolinks
+      && gfm
+      && (char === 104 || char === 119 || char === 102 || char === 72 || char === 87 || char === 70)
+      && startsWithAutolinkPrefix(source, cursor, source.length)
+    ) {
+      const autolink = gfm.tokenizeAutolink(source.slice(cursor))
+      if (autolink) {
+        consumeTokenBudget(tokenBudget)
+        return autolink
+      }
+    }
+
+    if (char >= 128 || PLAIN_TEXT_STOP[char] === 0) {
+      const limit = linkScan.emailStarts.length > 0
+        ? (() => {
+            const nextEmail = this.findPosition(linkScan.emailStarts, cursor + 1)
+            return nextEmail < 0 ? source.length : nextEmail
+          })()
+        : source.length
+      const end = scanPlainTextEnd(source, cursor, limit, allowExtendedAutolinks && gfm !== undefined)
+      if (end > cursor) {
+        const raw = cursor === 0 && end === source.length ? source : source.slice(cursor, end)
+        return {
+          token: { type: 'text', raw, text: decodeEntities(raw) },
+          raw,
+        }
+      }
+    }
+
+    return null
+  }
+
   private tokenizeAt(
     source: string,
     cursor: number,
     char: number,
     references: ReadonlyMap<string, LinkReference>,
-    _previousChar: string,
     linkScan: LinkScan,
     depth: number,
     workBudget: InlineWorkBudget,
@@ -593,66 +963,113 @@ export class InlineTokenizerBase {
   }
 
   private createLinkScan(src: string, allowExtendedAutolinks: boolean): LinkScan {
-    if (
-      !INDEXED_INLINE_SYNTAX.test(src)
-      && !(allowExtendedAutolinks && this.gfmSupport && src.includes('@'))
-    ) {
+    const flags = scanIndexedSyntaxFlags(src)
+    const hasEmailCandidate = allowExtendedAutolinks && this.gfmSupport !== undefined && (flags & HAS_AT) !== 0
+    const needsBreaks = this.inlineOptions.breaks === true && (flags & HAS_NEWLINE) !== 0
+    const needsHtml = this.inlineOptions.allowHtml === true && (flags & HAS_ANGLE) !== 0
+    const hasTilde = this.gfmSupport !== undefined && (flags & HAS_TILDE) !== 0
+    const hasBacktick = (flags & HAS_BACKTICK) !== 0
+    const hasBracket = (flags & HAS_BRACKET) !== 0
+    const hasAngle = (flags & HAS_ANGLE) !== 0
+
+    if (!hasBacktick && !hasBracket && !hasAngle && !hasTilde && !needsBreaks && !hasEmailCandidate) {
       return EMPTY_LINK_SCAN
     }
 
-    const closingBrackets: number[] = []
-    const matchingBrackets = new Map<number, number>()
-    const bracketStack: number[] = []
-    let protectedUntil = 0
-    const openingAngles: number[] = []
-    const closingAngles: number[] = []
-    const whitespaces: number[] = []
-    const doubleQuotes: number[] = []
-    const singleQuotes: number[] = []
-    const matchingParentheses = new Map<number, number>()
-    const parenthesisStack: number[] = []
-    const tildeClosers: number[][] = [[], [], []]
-    const emailLinks = (allowExtendedAutolinks ? this.gfmSupport?.emailLinks(src) : undefined) ?? new Map<number, number>()
-    const emailStarts = [...emailLinks.keys()]
-    const backtickRuns: DelimiterRun[] = []
-    const backtickClosers = new Map<number, DelimiterRun[]>()
-    const htmlClosingAngles: number[] = []
-    const htmlComments: number[] = []
-    const htmlInstructions: number[] = []
-    const htmlCdata: number[] = []
-    if (this.inlineOptions.allowHtml) {
+    // Fast path: tilde-only inputs (e.g. GFM strikethrough without links/code/HTML/emails)
+    if (hasTilde && !hasBacktick && !hasBracket && !hasAngle && !needsBreaks && !hasEmailCandidate) {
+      const tildeClosers: number[][] = [[], [], []]
+      let escaped = false
+      const gfm = this.gfmSupport!
       for (let index = 0; index < src.length; index++) {
-        if (src[index] !== '>') continue
+        const c = src.charCodeAt(index)
+        if (escaped) {
+          escaped = false
+        } else if (c === 92) {
+          escaped = true
+        } else if (c === 126) {
+          const tildeLength = gfm.isTildeCloser(src, index)
+          if (tildeLength) tildeClosers[tildeLength].push(index)
+        }
+      }
+      return {
+        ...EMPTY_LINK_SCAN,
+        tildeClosers,
+      }
+    }
+
+    // Fast path: backtick-only inputs (inline code without links/tildes/HTML/emails)
+    if (hasBacktick && !hasBracket && !hasAngle && !hasTilde && !needsBreaks && !hasEmailCandidate) {
+      const backtickRuns: DelimiterRun[] = []
+      const backtickClosers = new Map<number, DelimiterRun[]>()
+      for (let index = 0; index < src.length; index++) {
+        if (src.charCodeAt(index) === 96) {
+          this.indexBacktickRun(src, index, backtickRuns, backtickClosers)
+          index += backtickRuns[backtickRuns.length - 1].length - 1
+        }
+      }
+      return {
+        ...EMPTY_LINK_SCAN,
+        backtickRuns,
+        backtickClosers,
+      }
+    }
+
+    const closingBrackets: number[] = hasBracket ? [] : EMPTY_LINK_SCAN.closingBrackets
+    const matchingBrackets = hasBracket ? new Map<number, number>() : EMPTY_LINK_SCAN.matchingBrackets
+    const bracketStack: number[] | undefined = hasBracket ? [] : undefined
+    let protectedUntil = 0
+    let openingAngles: number[] = EMPTY_LINK_SCAN.openingAngles
+    let closingAngles: number[] = EMPTY_LINK_SCAN.closingAngles
+    let whitespaces: number[] = EMPTY_LINK_SCAN.whitespaces
+    let doubleQuotes: number[] = EMPTY_LINK_SCAN.doubleQuotes
+    let singleQuotes: number[] = EMPTY_LINK_SCAN.singleQuotes
+    let matchingParentheses = EMPTY_LINK_SCAN.matchingParentheses
+    let parenthesisStack: number[] | undefined
+    const tildeClosers: number[][] = hasTilde ? [[], [], []] : EMPTY_LINK_SCAN.tildeClosers
+    const emailLinks = hasEmailCandidate ? this.gfmSupport!.emailLinks(src) : EMPTY_LINK_SCAN.emailLinks
+    const emailStarts = emailLinks.size > 0 ? [...emailLinks.keys()] : EMPTY_LINK_SCAN.emailStarts
+    const backtickRuns: DelimiterRun[] = hasBacktick ? [] : EMPTY_LINK_SCAN.backtickRuns
+    const backtickClosers = hasBacktick ? new Map<number, DelimiterRun[]>() : EMPTY_LINK_SCAN.backtickClosers
+    const htmlClosingAngles: number[] = needsHtml ? [] : EMPTY_LINK_SCAN.htmlClosingAngles
+    const htmlComments: number[] = needsHtml ? [] : EMPTY_LINK_SCAN.htmlComments
+    const htmlInstructions: number[] = needsHtml ? [] : EMPTY_LINK_SCAN.htmlInstructions
+    const htmlCdata: number[] = needsHtml ? [] : EMPTY_LINK_SCAN.htmlCdata
+    if (needsHtml) {
+      for (let index = 0; index < src.length; index++) {
+        if (src.charCodeAt(index) !== 62) continue
         htmlClosingAngles.push(index)
         if (src.slice(index - 2, index) === '--') htmlComments.push(index - 2)
-        if (src[index - 1] === '?') htmlInstructions.push(index - 1)
+        if (src.charCodeAt(index - 1) === 63) htmlInstructions.push(index - 1)
         if (src.slice(index - 2, index) === ']]') htmlCdata.push(index - 2)
       }
     }
-    const lineBreaks: number[] = []
+    const lineBreaks: number[] = needsHtml ? [] : EMPTY_LINK_SCAN.lineBreaks
     let lastNonWhitespace = -1
-    let parenthesisBalance = new Int32Array(0)
+    let parenthesisBalance = EMPTY_LINK_SCAN.parenthesisBalance
     let trackDirectSyntax = false
     let escaped = false
 
-    for (let index = 0; index < src.length; index++) {
-      if (src[index] === '`') {
-        this.indexBacktickRun(src, index, backtickRuns, backtickClosers)
-        index += backtickRuns.at(-1)!.length - 1
+    if (hasBacktick) {
+      for (let index = 0; index < src.length; index++) {
+        if (src.charCodeAt(index) === 96) {
+          this.indexBacktickRun(src, index, backtickRuns, backtickClosers)
+          index += backtickRuns[backtickRuns.length - 1].length - 1
+        }
       }
     }
+    const trackBreaks = this.inlineOptions.breaks === true
+    const gfm = this.gfmSupport
     for (let index = 0; index < src.length; index++) {
       const char = src.charCodeAt(index)
-      if (this.inlineOptions.breaks && !/\s/.test(src[index])) lastNonWhitespace = index
-      if (this.inlineOptions.allowHtml) {
-        if (char === 10) lineBreaks.push(index)
-      }
+      if (trackBreaks && !/\s/.test(src[index])) lastNonWhitespace = index
+      if (needsHtml && char === 10) lineBreaks.push(index)
       if (trackDirectSyntax) {
         parenthesisBalance[index + 1] = parenthesisBalance[index]
-      }
-
-      if (trackDirectSyntax && InlineTokenizerBase.isWhitespace(char)) {
-        whitespaces.push(index)
+        if (InlineTokenizerBase.isWhitespace(char)) {
+          if (whitespaces === EMPTY_LINK_SCAN.whitespaces) whitespaces = []
+          whitespaces.push(index)
+        }
       }
 
       if (escaped) {
@@ -661,20 +1078,22 @@ export class InlineTokenizerBase {
         escaped = true
       } else {
         if (index >= protectedUntil) {
-          const tildeLength = this.gfmSupport?.isTildeCloser(src, index) ?? 0
-          if (tildeLength) tildeClosers[tildeLength].push(index)
-          if (char === 96) {
+          if (char === 126 && gfm) {
+            const tildeLength = gfm.isTildeCloser(src, index)
+            if (tildeLength) tildeClosers[tildeLength].push(index)
+          } else if (char === 96) {
             const run = this.findContainingDelimiterRun(backtickRuns, index)!
             const length = run.start + run.length - index
             const close = this.findDelimiterRun(backtickClosers.get(length) ?? [], run.start + run.length + 1)
             protectedUntil = close ? close.start + close.length : run.start + run.length
           } else if (char === 60) {
-            const angle = PATTERNS.angleUri.exec(src.slice(index)) ?? PATTERNS.angleEmail.exec(src.slice(index))
-            const tag = this.inlineOptions.allowHtml ? this.tokenizeHtml(src, index, { htmlClosingAngles, htmlComments, htmlInstructions, htmlCdata, lineBreaks } as LinkScan) : null
+            const slice = src.slice(index)
+            const angle = PATTERNS.angleUri.exec(slice) ?? PATTERNS.angleEmail.exec(slice)
+            const tag = needsHtml ? this.tokenizeHtml(src, index, { htmlClosingAngles, htmlComments, htmlInstructions, htmlCdata, lineBreaks } as LinkScan) : null
             protectedUntil = index + (angle?.[0].length ?? tag?.raw.length ?? 0)
-          } else if (char === 91) bracketStack.push(index)
+          } else if (char === 91) bracketStack!.push(index)
           else if (char === 93) {
-            const open = bracketStack.pop()
+            const open = bracketStack!.pop()
             if (open !== undefined) matchingBrackets.set(open, index)
           }
         }
@@ -683,18 +1102,30 @@ export class InlineTokenizerBase {
           if (!trackDirectSyntax && src.charCodeAt(index + 1) === 40) {
             trackDirectSyntax = true
             parenthesisBalance = new Int32Array(src.length + 1)
+            matchingParentheses = new Map<number, number>()
+            parenthesisStack = []
           }
-        } else if (trackDirectSyntax && char === 60) openingAngles.push(index)
-        else if (trackDirectSyntax && char === 62) closingAngles.push(index)
-        else if (trackDirectSyntax && char === 34) doubleQuotes.push(index)
-        else if (trackDirectSyntax && char === 39) singleQuotes.push(index)
-        else if (trackDirectSyntax && char === 40) {
-          parenthesisStack.push(index)
-          parenthesisBalance[index + 1]++
-        } else if (trackDirectSyntax && char === 41) {
-          const opening = parenthesisStack.pop()
-          if (opening !== undefined) matchingParentheses.set(opening, index)
-          parenthesisBalance[index + 1]--
+        } else if (trackDirectSyntax) {
+          if (char === 60) {
+            if (openingAngles === EMPTY_LINK_SCAN.openingAngles) openingAngles = []
+            openingAngles.push(index)
+          } else if (char === 62) {
+            if (closingAngles === EMPTY_LINK_SCAN.closingAngles) closingAngles = []
+            closingAngles.push(index)
+          } else if (char === 34) {
+            if (doubleQuotes === EMPTY_LINK_SCAN.doubleQuotes) doubleQuotes = []
+            doubleQuotes.push(index)
+          } else if (char === 39) {
+            if (singleQuotes === EMPTY_LINK_SCAN.singleQuotes) singleQuotes = []
+            singleQuotes.push(index)
+          } else if (char === 40) {
+            parenthesisStack!.push(index)
+            parenthesisBalance[index + 1]++
+          } else if (char === 41) {
+            const opening = parenthesisStack!.pop()
+            if (opening !== undefined) matchingParentheses.set(opening, index)
+            parenthesisBalance[index + 1]--
+          }
         }
       }
     }
@@ -709,7 +1140,7 @@ export class InlineTokenizerBase {
       singleQuotes,
       matchingParentheses,
       parenthesisBalance,
-      destinations: new Map(),
+      destinations: hasBracket ? new Map() : EMPTY_LINK_SCAN.destinations,
       tildeClosers,
       emailLinks,
       emailStarts,
@@ -1015,9 +1446,9 @@ export class InlineTokenizerBase {
    * and an image built here its alt text.
    */
   private release(tokens: InlineToken[], tokenBudget?: TokenBudget): void {
-    const document = this.document!
+    const document = this.document
     // Nothing to return without a budget or measured rule tokens.
-    if (!tokenBudget && !document.custom) return
+    if (!tokenBudget && !document?.custom) return
     let count = 0
     let custom = 0
     let altText = 0
@@ -1026,31 +1457,44 @@ export class InlineTokenizerBase {
       const level = pending.pop()!
       count += level.length
       for (const token of level) {
-        const measure = document.custom ? document.measures.get(token) : undefined
+        const measure = document?.custom ? document.measures.get(token) : undefined
         if (measure) {
           count += measure.nodes
           if (rendersChildren(token)) custom += measure.containers
           continue
         }
-        const image = document.custom ? document.images.get(token) : undefined
+        const image = document?.custom ? document.images.get(token) : undefined
         if (image !== undefined) {
           altText += image
-          document.images.delete(token)
+          document!.images.delete(token)
         }
         if ('tokens' in token) pending.push(token.tokens)
       }
     }
     releaseTokenBudget(tokenBudget, count)
-    releaseTokenBudget(document.nodes, custom)
-    document.altText -= altText
+    if (document) {
+      releaseTokenBudget(document.nodes, custom)
+      document.altText -= altText
+    }
   }
 
   private containsLink(tokens: InlineToken[]): boolean {
-    return tokens.some(token => {
-      const measure = this.document!.custom ? this.document!.measures.get(token) : undefined
-      if (measure) return measure.link
-      return token.type === 'link' || ('tokens' in token && this.containsLink(token.tokens))
-    })
+    const doc = this.document
+    const hasCustom = doc?.custom === true
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i]
+      if (hasCustom) {
+        const measure = doc!.measures.get(token)
+        if (measure) {
+          if (measure.link) return true
+          continue
+        }
+      }
+      if (token.type === 'link' || ('tokens' in token && this.containsLink(token.tokens))) {
+        return true
+      }
+    }
+    return false
   }
 
   /**
@@ -1061,22 +1505,26 @@ export class InlineTokenizerBase {
    * text from the Markdown itself is bounded by the Markdown.
    */
   private withAltText(image: ImageToken, children: InlineToken[], tokenBudget?: TokenBudget): ImageToken {
-    const document = this.document!
-    const customLength = (tokens: InlineToken[]): number => {
-      let length = 0
-      for (const token of tokens) {
-        if (!('tokens' in token)) {
-          length += document.images.get(token) ?? 0
-          continue
+    const document = this.document
+    const hasCustom = document?.custom === true
+    let custom = 0
+    if (hasCustom) {
+      const customLength = (tokens: InlineToken[]): number => {
+        let length = 0
+        for (const token of tokens) {
+          if (!('tokens' in token)) {
+            length += document!.images.get(token) ?? 0
+            continue
+          }
+          const measure = document!.measures.get(token)
+          length += measure ? measure.text : customLength(token.tokens)
         }
-        const measure = document.measures.get(token)
-        length += measure ? measure.text : customLength(token.tokens)
+        return length
       }
-      return length
+      custom = customLength(children)
     }
-    const custom = document.custom ? customLength(children) : 0
     this.release(children, tokenBudget)
-    keepAltText(document, custom)
+    if (document) keepAltText(document, custom)
     // Link text tokenized again builds this again, so long pieces, such as a
     // rule token's text, are shared by concatenation rather than copied each
     // time, and runs of short ones are joined.
@@ -1087,7 +1535,7 @@ export class InlineTokenizerBase {
       for (let index = 0; index < tokens.length; index++) {
         const token = tokens[index]!
         if ('tokens' in token) {
-          if (!document.custom || document.measures.get(token)?.text !== 0) collect(token.tokens)
+          if (!hasCustom || document!.measures.get(token)?.text !== 0) collect(token.tokens)
           continue
         }
         const value: unknown = token.type === 'br' ? '\n' : (token as { text?: unknown }).text
@@ -1107,7 +1555,7 @@ export class InlineTokenizerBase {
     collect(children)
     pieces.length = count
     image.text = count > 0 ? shared + pieces.join('') : shared
-    if (custom > 0) document.images.set(image, custom)
+    if (custom > 0 && document) document.images.set(image, custom)
     return image
   }
 

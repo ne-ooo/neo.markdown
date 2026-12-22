@@ -13,11 +13,17 @@ import type {
   ParserOptions,
 } from './types.js'
 import { consumeTokenBudget, type TokenBudget } from './token-budget.js'
+import {
+  getTrustedBuiltinBlockRule,
+  registerTokenizerTrustCheck,
+  type BuiltinRuleSnapshot,
+} from './builtin-rules.js'
 
 interface InternalBlockRule {
   rule: BlockRule
   priority: number
   order: number
+  snapshot: BuiltinRuleSnapshot | undefined
 }
 
 /** Internal top-level reset point. Positions refer to normalized Markdown. */
@@ -60,8 +66,10 @@ export interface BlockContinuationScope {
 export type BlockContinuationFactory = (cursor: number, readThrough: () => number) => BlockContinuationScope | undefined
 
 export function normalizeMarkdown(src: string): string {
-  const text = src.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\0/g, '\ufffd')
-  return text && !text.endsWith('\n') ? text + '\n' : text
+  const text = src.indexOf('\r') === -1 && src.indexOf('\0') === -1
+    ? src
+    : src.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\0/g, '\ufffd')
+  return text.length > 0 && text.charCodeAt(text.length - 1) !== 10 ? text + '\n' : text
 }
 
 const DEFAULT_MAX_NESTING_DEPTH = 100
@@ -78,6 +86,10 @@ export const MIN_NESTED_WORK = 4_000_000
 export class Tokenizer {
   private readonly options: Readonly<ParserOptions>
   private readonly rules: InternalBlockRule[]
+  private readonly interruptingRules: InternalBlockRule[]
+  private readonly plainStartRules: InternalBlockRule[]
+  private readonly initiallyAllBuiltin: boolean
+  private readonly fastPlainParagraph: boolean
   private readonly maxNestingDepth: number
   private nestedWork: NestedWork | undefined
 
@@ -89,6 +101,37 @@ export class Tokenizer {
     this.options = options
     this.maxNestingDepth = this.resolveMaxNestingDepth(options.maxNestingDepth)
     this.rules = this.buildRules(blockRules, customRules)
+    this.interruptingRules = this.rules.filter((candidate) => candidate.rule.starts !== undefined)
+    this.initiallyAllBuiltin = customRules.length === 0
+      && this.rules.every((candidate) => candidate.snapshot !== undefined)
+    this.fastPlainParagraph = this.initiallyAllBuiltin
+      && this.rules.some((candidate) => candidate.rule.name === 'paragraph')
+    this.plainStartRules = this.initiallyAllBuiltin
+      ? this.rules.filter((candidate) => {
+          const name = candidate.rule.name
+          return name === 'paragraph' || name === 'setextHeading' || (name === 'table' && options.gfm === true)
+        })
+      : this.rules
+    registerTokenizerTrustCheck(this, () => this.areRulesStillTrusted())
+  }
+
+  private areRulesStillTrusted(): boolean {
+    if (!this.initiallyAllBuiltin) return false
+    const rules = this.rules
+    for (let i = 0; i < rules.length; i++) {
+      const candidate = rules[i]
+      const snap = candidate.snapshot!
+      const rule = candidate.rule
+      if (
+        rule.tokenize !== snap.tokenize
+        || rule.starts !== snap.starts
+        || rule.name !== snap.name
+        || rule.priority !== snap.priority
+      ) {
+        return false
+      }
+    }
+    return true
   }
 
   private resolveMaxNestingDepth(configuredDepth: number | undefined): number {
@@ -106,6 +149,7 @@ export class Tokenizer {
         ? rule.priority
         : DEFAULT_CUSTOM_PRIORITY,
       order,
+      snapshot: getTrustedBuiltinBlockRule(rule),
     }))
 
     for (const rule of customRules) {
@@ -113,6 +157,7 @@ export class Tokenizer {
         rule,
         priority: this.resolveRulePriority(rule, resolved),
         order: resolved.length,
+        snapshot: undefined,
       })
     }
 
@@ -178,9 +223,72 @@ export class Tokenizer {
     continuations?: BlockContinuationFactory
   ): BlockToken[] {
     const markdown = normalizeMarkdown(src)
+    const mdLen = markdown.length
+    const rules = this.rules
+    const ruleCount = rules.length
 
     const tokens: BlockToken[] = []
     let cursor = start
+
+    // Fast path for non-incremental, non-lazy tokenization when all rules are
+    // unmodified built-ins: share one context object across blocks in this level
+    // and dispatch plain-text starts directly without touching custom-rule hooks.
+    const rulesTrusted = this.areRulesStillTrusted()
+    if (rulesTrusted && !checkpoint && !continuations && !lazyLines) {
+      let sharedContext: BlockRuleContext | undefined
+      const fastPlain = this.fastPlainParagraph
+      while (cursor < mdLen) {
+        const c0 = markdown.charCodeAt(cursor)
+        if (c0 === 10) {
+          cursor++
+          continue
+        }
+
+        // Fast path: a plain non-syntax starting char can only match table,
+        // setextHeading, or paragraph; when single-line (followed by EOF or
+        // blank line), it is guaranteed to be a single-line paragraph.
+        const isPlainStart = c0 > 62 && c0 !== 91 && c0 !== 95 && c0 !== 96 && c0 !== 126
+        if (fastPlain && isPlainStart) {
+          const nl = markdown.indexOf('\n', cursor)
+          const lineEnd = nl === -1 ? mdLen : nl
+          if (nl === -1 || nl + 1 >= mdLen || markdown.charCodeAt(nl + 1) === 10) {
+            let textEnd = lineEnd
+            while (textEnd > cursor) {
+              const tc = markdown.charCodeAt(textEnd - 1)
+              if (tc !== 32 && tc !== 9) break
+              textEnd--
+            }
+            const raw = cursor === 0 && lineEnd === mdLen ? markdown : markdown.slice(cursor, lineEnd)
+            const text = textEnd === lineEnd ? raw : markdown.slice(cursor, textEnd)
+            consumeTokenBudget(tokenBudget)
+            tokens.push({ type: 'paragraph', raw, text, tokens: [] })
+            cursor = nl === -1 ? mdLen : nl + 1
+            continue
+          }
+        }
+
+        const remaining = cursor === 0 ? markdown : markdown.slice(cursor)
+        sharedContext ??= this.createSimpleContext(depth, tokenBudget)
+        let consumed = 0
+        const activeRules = isPlainStart ? this.plainStartRules : rules
+        const activeCount = activeRules.length
+
+        for (let i = 0; i < activeCount; i++) {
+          const candidate = activeRules[i]
+          const result = candidate.snapshot!.tokenize(remaining, this.options, sharedContext)
+          if (!result) continue
+
+          consumeTokenBudget(tokenBudget)
+          tokens.push(result.token)
+          consumed = result.raw.length
+          break
+        }
+
+        cursor += consumed || 1
+      }
+      return tokens
+    }
+
     let checkpointStart = start
     let previousBudget = tokenBudget?.remaining ?? 0
     let previousNested = this.nestedWork?.remaining ?? 0
@@ -191,14 +299,14 @@ export class Tokenizer {
       nestedRefused: (this.nestedWork?.refusals ?? 0) !== previousRefusals,
     })
 
-    while (cursor < markdown.length) {
+    while (cursor < mdLen) {
       if (markdown.charCodeAt(cursor) === 10) {
         cursor++
         continue
       }
 
-      const remaining = markdown.slice(cursor)
-      const observe = checkpoint ? (end: number) => { dependencyEnd = Math.max(dependencyEnd, Math.min(markdown.length + 1, cursor + end)) } : undefined
+      const remaining = cursor === 0 ? markdown : markdown.slice(cursor)
+      const observe = checkpoint ? (end: number) => { dependencyEnd = Math.max(dependencyEnd, Math.min(mdLen + 1, cursor + end)) } : undefined
       // Every built-in start probe reads at most two lines. Longer reads report their own dependencies.
       if (observe) {
         const first = remaining.indexOf('\n')
@@ -210,7 +318,8 @@ export class Tokenizer {
       let consumed = 0
       let token: BlockToken | undefined
 
-      for (const candidate of this.rules) {
+      for (let i = 0; i < ruleCount; i++) {
+        const candidate = rules[i]
         const result = candidate.rule.tokenize(remaining, this.options, context)
         if (!result) continue
 
@@ -239,9 +348,31 @@ export class Tokenizer {
     }
 
     if (checkpoint && checkpointStart < cursor) checkpoint({ start: checkpointStart, end: cursor,
-      dependencyEnd: markdown.length + 1, budgetCost: previousBudget - (tokenBudget?.remaining ?? 0), ...nestedSpent() })
+      dependencyEnd: mdLen + 1, budgetCost: previousBudget - (tokenBudget?.remaining ?? 0), ...nestedSpent() })
 
     return tokens
+  }
+
+  private createSimpleContext(depth: number, tokenBudget?: TokenBudget): BlockRuleContext {
+    return {
+      depth,
+      maxNestingDepth: this.maxNestingDepth,
+      tokenize: (src, nestedDepth, lazy) => this.tokenizeInternal(src, nestedDepth, tokenBudget, lazy),
+      isLazyLine: () => false,
+      reserveNested: (length) => {
+        const work = this.nestedWork
+        if (!work) return true
+        if (work.remaining < length) {
+          work.refusals++
+          return false
+        }
+        work.remaining -= length
+        return true
+      },
+      interruptsParagraph: (src, paragraphPriority, excludedRule) =>
+        this.interruptsParagraph(src, paragraphPriority, excludedRule),
+      consumeTokens: (count = 1) => consumeTokenBudget(tokenBudget, count),
+    }
   }
 
   private createContext(depth: number, tokenBudget?: TokenBudget, cursor = 0, lazyLines?: LazyLineSet,
@@ -279,9 +410,45 @@ export class Tokenizer {
   }
 
   private interruptsParagraph(src: string, paragraphPriority: number, excludedRule?: string): boolean {
-    for (const candidate of this.rules) {
-      if (candidate.priority <= paragraphPriority || candidate.rule.name === excludedRule) continue
-      if (candidate.rule.starts?.(src, this.options)) return true
+    const trusted = this.areRulesStillTrusted()
+    if (trusted && paragraphPriority >= 100) {
+      // Quick reject for unmodified built-in rules when the first non-space char
+      // cannot begin any interrupting block (code, heading, hr, blockquote, list, html)
+      // and line 2 cannot begin a GFM table delimiter row.
+      let pos = 0
+      const len = src.length
+      if (pos < len && src.charCodeAt(pos) === 32) pos++
+      if (pos < len && src.charCodeAt(pos) === 32) pos++
+      if (pos < len && src.charCodeAt(pos) === 32) pos++
+      if (pos < len && src.charCodeAt(pos) !== 32) {
+        const c = src.charCodeAt(pos)
+        // Only these chars can start code/heading/hr/blockquote/list (including 01.)/html
+        if (
+          c !== 35 && c !== 42 && c !== 43 && c !== 45 && c !== 48 && c !== 49 // # * + - 0 1
+          && c !== 60 && c !== 62 && c !== 95 && c !== 96 && c !== 126 // < > _ ` ~
+        ) {
+          // Only GFM table could still interrupt if enabled and not excluded
+          if (this.options.gfm !== true || excludedRule === 'table') {
+            return false
+          }
+          const nl = src.indexOf('\n')
+          if (nl < 1 || nl + 1 >= len) return false
+          let p2 = nl + 1
+          while (p2 < len && src.charCodeAt(p2) === 32) p2++
+          if (p2 >= len) return false
+          const c2 = src.charCodeAt(p2)
+          if (c2 !== 124 && c2 !== 45 && c2 !== 58) return false // | - :
+        }
+      }
+    }
+    const rules = trusted ? this.interruptingRules : this.rules
+    const len = rules.length
+    for (let i = 0; i < len; i++) {
+      const candidate = rules[i]
+      if (candidate.priority <= paragraphPriority) break
+      if (candidate.rule.name === excludedRule) continue
+      const starts = trusted ? candidate.snapshot!.starts : candidate.rule.starts
+      if (starts?.call(candidate.rule, src, this.options)) return true
     }
     return false
   }

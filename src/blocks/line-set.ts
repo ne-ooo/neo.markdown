@@ -22,10 +22,18 @@ export class LineSet implements LazyLineSet {
   private count = 0
 
   /** Sorts the offsets once: a custom rule's Set may hold them in any order. */
-  constructor(offsets: Iterable<number> = []) {
+  constructor(offsets?: Iterable<number>) {
+    if (!offsets) {
+      this.offsets = new Int32Array(MIN_CAPACITY)
+      return
+    }
     if (offsets instanceof LineSet) {
       this.offsets = offsets.offsets.slice(0, Math.max(offsets.count, MIN_CAPACITY))
       this.count = offsets.count
+      return
+    }
+    if (Array.isArray(offsets) && offsets.length === 0) {
+      this.offsets = new Int32Array(MIN_CAPACITY)
       return
     }
     const valid: number[] = []

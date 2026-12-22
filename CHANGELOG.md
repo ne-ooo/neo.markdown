@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Performance
+
+- **Block tokenizer & built-in rules**: Skip regex passes in `normalizeMarkdown` when inputs contain no `\r` or `\0`; reuse a single `BlockRuleContext` per level in non-incremental tokenization; add single-line plain-paragraph and plain-start rule dispatch; add leading character-code guards across all built-in block rules (`code`, `definition`, `heading`, `hr`, `table`, `blockquote`, `list`, `html`, `indentedCode`, `setextHeading`, `paragraph`), lazy `LineSet`/`ParagraphState` and lookahead marker reuse in `list`, and zero-slice `indentationAt`/`isBlankRange` helpers in `whitespace.ts`.
+- **Inline tokenizer, emphasis & GFM autolinks**: Replace per-character GFM negative-lookahead regex scanning with lookup-table plain-text and unrolled indexed-syntax scans when no custom inline rules are registered; inline zero-wrapper plain-text and emphasis-delimiter dispatch; share empty `LinkScan` structures for unused features; add ASCII lookup-table flanking checks and dead-slice elimination in `emphasis.ts`; replace regex scanning in GFM `tokenizeAutolink` with char-code scanning.
+- **Parser pipeline, escaping & renderer**: Populate inline tokens in place on freshly created non-incremental block trees; lazily allocate reference maps and custom-token documents; skip redundant post-tokenization graph validation inside `parse()` for unmodified built-in parsers with no token transforms (retaining full validation on `render()`, custom rules, tampered rules, and transforms); add char-code fast paths for `escape()`, `isSafeUrl()`, `sanitizeUrl()`, `decodeEntities()`, `decodeMarkdown()`, and `normalizeDestination()`, and avoid per-token budget/array overhead in `HtmlRenderer` when `maxOutputLength` is unset.
+
 ## [3.1.0] - 2026-11-08
 
 ### Added

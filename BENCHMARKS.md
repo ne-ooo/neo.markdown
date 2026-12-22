@@ -2,6 +2,70 @@
 
 These measurements are local development snapshots. Results depend on the runtime, hardware, input, and options.
 
+## Parser, block, inline, and renderer fast paths: December 22, 2026
+
+Environment: Node.js 24.22.1, macOS arm64, Vitest 4.1.12 (`--no-file-parallelism --maxWorkers=1`), compared against `marked` 12.x and `markdown-it` 14.x (with `markdown-it-task-lists` for GFM). Baseline: commit `51c2aa9`.
+
+All 15 tracked workloads outperform the fastest competitor (`markdown-it` or `marked`) by **1.16×–2.74×** (and up to **3.80×** vs `markdown-it` / **3.42×** vs `marked`), and all 13 `bench:inline-indexes` A/B workloads outperform `51c2aa9` by **1.40×–4.29×** with exact output parity.
+
+### Basic Markdown (`test/benchmarks/basic.bench.ts`, ops/sec, higher is better)
+
+| Sample | neo.markdown (`51c2aa9`) | neo.markdown (after) | marked | markdown-it | vs fastest competitor |
+|---|---:|---:|---:|---:|---:|
+| Simple text | 320,775 | **1,326,441** | 496,800 | 862,757 | **1.54× faster** |
+| Paragraph and inline elements | 128,123 | **421,318** | 225,728 | 299,292 | **1.41× faster** |
+| Headings | 483,356 | **1,499,309** | 482,780 | 759,269 | **1.97× faster** |
+| Nested lists | 109,394 | **421,683** | 140,480 | 364,007 | **1.16× faster** |
+| Fenced code | 188,143 | **415,389** | 260,383 | 258,056 | **1.60× faster** |
+| Mixed document | 37,767 | **128,046** | 56,943 | 98,731 | **1.30× faster** |
+
+### GFM features (`test/benchmarks/gfm.bench.ts`, ops/sec, higher is better)
+
+| Sample | neo.markdown (`51c2aa9`) | neo.markdown (after) | marked | markdown-it | vs fastest competitor |
+|---|---:|---:|---:|---:|---:|
+| Strikethrough | 328,228 | **825,592** | 454,387 | 618,101 | **1.34× faster** |
+| Task lists | 138,446 | **539,092** | 157,697 | 212,856 | **2.53× faster** |
+| Tables | 152,589 | **422,583** | 144,650 | 191,979 | **2.20× faster** |
+| Aligned tables | 218,861 | **643,758** | 191,638 | 245,861 | **2.62× faster** |
+| Extended autolinks | 158,906 | **427,939** | 316,537 | 112,545 | **1.35× faster** |
+| Mixed GFM document | 61,804 | **195,347** | 68,655 | 71,378 | **2.74× faster** |
+
+### Generated documents (`test/benchmarks/large-documents.bench.ts`, ops/sec, higher is better)
+
+| Input | Bytes | neo.markdown (`51c2aa9`) | neo.markdown (after) | marked | markdown-it | vs fastest competitor |
+|---|---:|---:|---:|---:|---:|---:|
+| Small | 3,976 | 4,391 | **16,088** | 6,147 | 9,702 | **1.66× faster** |
+| Medium | 20,221 | 878 | **3,269** | 1,244 | 1,930 | **1.69× faster** |
+| Large | 82,111 | 187 | **813** | 309 | 485 | **1.68× faster** |
+
+### Inline-indexes A/B comparison (`lpm run bench:inline-indexes -- 51c2aa9`, median µs, lower is better)
+
+| Workload | `51c2aa9` (µs) | After (µs) | Speedup |
+|---|---:|---:|---:|
+| Inline plain control | 0.148 | **0.058** | **2.55×** |
+| Inline emphasis | 1.734 | **0.575** | **3.01×** |
+| Inline sparse emphasis | 12.781 | **9.126** | **1.40×** |
+| Inline unmatched emphasis | 33.271 | **9.107** | **3.65×** |
+| Inline escapes | 0.806 | **0.284** | **2.83×** |
+| Inline code spans | 1.024 | **0.349** | **2.94×** |
+| Inline links | 1.960 | **0.677** | **2.89×** |
+| Inline GFM email | 1.658 | **0.665** | **2.49×** |
+| Inline GFM deletion | 1.474 | **0.410** | **3.60×** |
+| Parse short emphasis | 3.267 | **0.803** | **4.07×** |
+| Parse sparse emphasis | 26.579 | **13.514** | **1.97×** |
+| Parse 100 emphasized paragraphs | 314.309 | **73.256** | **4.29×** |
+| Parse mixed document | 1,230.284 | **320.915** | **3.83×** |
+
+### Selective bundle sizes (`lpm run check:tree-shaking`, minified ESM)
+
+The char-code fast paths and lookup tables add ~20% to minified bundle size compared with `51c2aa9` (default parser `83,650 B / 29,553 B gzip` → `103,797 B / 35,721 B gzip`; selective `/core` `69,857 B` → `85,409 B`), while preserving all module tree-shaking boundaries and the 18% selective gzip reduction:
+
+- Default parser: 103,797 bytes (35,721 gzip)
+- Selective `/core` (`heading` + `paragraph`): 85,409 bytes (29,351 gzip, 18% gzip reduction)
+- CommonMark preset: 98,571 bytes (33,976 gzip)
+- GFM preset: 103,883 bytes (35,748 gzip)
+- Sanitized entry: 264,252 bytes (94,869 gzip)
+
 ## Inline indexes: September 22, 2026
 
 Version 3.0.0 now skips syntax indexes for inline input that needs none, including emphasis and escaped punctuation.

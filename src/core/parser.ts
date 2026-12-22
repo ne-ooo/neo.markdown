@@ -33,11 +33,13 @@ import {
   type TokenBudget,
 } from './token-budget.js'
 import { gfmInlineSupport, type GfmInlineSupport } from '../inline/gfm-support.js'
+import { inlineTokenizerHasCustomRules, isTokenizerTrusted } from './builtin-rules.js'
 
 const MAX_UGC_INPUT_LENGTH = 1_000_000
 const MAX_UGC_OUTPUT_LENGTH = 20_000_000
 const RAW_HTML_ERROR = 'Raw HTML tokens require allowHtml: true'
 const HARD_MAX_RENDER_DEPTH = 256
+const EMPTY_REFERENCES: ReadonlyMap<string, LinkReference> = /* @__PURE__ */ new Map()
 
 /**
  * Markdown parser implementation
@@ -195,7 +197,20 @@ export class MarkdownParserBase implements Parser {
    * @returns HTML string
    */
   parse(markdown: string): string {
-    return this.builder.withDocument(undefined, () => this.render(this.tokenize(markdown)))
+    if (this.render !== MarkdownParserBase.prototype.render) {
+      return this.builder.withDocument(undefined, () => this.render(this.tokenize(markdown)))
+    }
+    const trustedBefore = isTokenizerTrusted(this.blockTokenizer)
+      && !inlineTokenizerHasCustomRules(this.inlineTokenizer)
+      && this.tokenTransforms.length === 0
+      && this.tokenize === MarkdownParserBase.prototype.tokenize
+      && this.tokenizeBlocks === MarkdownParserBase.prototype.tokenizeBlocks
+      && this.tokenizeInline === MarkdownParserBase.prototype.tokenizeInline
+    return this.builder.withDocument(undefined, () => {
+      const tokens = this.tokenize(markdown)
+      const trusted = trustedBefore && isTokenizerTrusted(this.blockTokenizer)
+      return this.renderTokens(tokens, trusted)
+    })
   }
 
   parseDocument(markdown: string, options?: DocumentOptions): DocumentResult {
@@ -218,24 +233,26 @@ export class MarkdownParserBase implements Parser {
     return this.builder.withDocument(undefined, () => this.renderTokens(tokens))
   }
 
-  private renderTokens(tokens: BlockToken[]): string {
-    // Validate caller-provided graphs before plugins can recursively walk or
-    // clone them. Transformed output is validated again below.
-    if (this.tokenTransforms.length > 0) {
-      this.validateBlockTokens(tokens, 0, new Set<object>(), this.newTokenBudget())
-    }
-
+  private renderTokens(tokens: BlockToken[], trusted = false): string {
     let transformedTokens = tokens
 
-    // Apply token transforms from plugins
-    for (const transform of this.tokenTransforms) {
-      transformedTokens = transform(transformedTokens)
-    }
+    if (!trusted) {
+      // Validate caller-provided graphs before plugins can recursively walk or
+      // clone them. Transformed output is validated again below.
+      if (this.tokenTransforms.length > 0) {
+        this.validateBlockTokens(tokens, 0, new Set<object>(), this.newTokenBudget())
+      }
 
-    this.validateBlockTokens(transformedTokens, 0, new Set<object>(), this.newTokenBudget())
+      // Apply token transforms from plugins
+      for (const transform of this.tokenTransforms) {
+        transformedTokens = transform(transformedTokens)
+      }
 
-    if (!this.options.allowHtml) {
-      this.assertNoRawHtmlBlocks(transformedTokens)
+      this.validateBlockTokens(transformedTokens, 0, new Set<object>(), this.newTokenBudget())
+
+      if (!this.options.allowHtml) {
+        this.assertNoRawHtmlBlocks(transformedTokens)
+      }
     }
 
     const outputLimit = this.options.maxOutputLength
@@ -275,20 +292,32 @@ export class MarkdownParserBase implements Parser {
     }
 
     const tokenBudget = this.newTokenBudget()
+    const trustedBefore = isTokenizerTrusted(this.blockTokenizer)
     const blockTokens = this.tokenizeBlocks(markdown, tokenBudget)
-    const references = new Map<string, LinkReference>()
-    this.collectReferenceDefinitions(blockTokens, references)
+    const references = this.collectReferenceDefinitions(blockTokens) ?? EMPTY_REFERENCES
+    const blockRulesTrusted = trustedBefore && isTokenizerTrusted(this.blockTokenizer)
+    const hasCustomInline = inlineTokenizerHasCustomRules(this.inlineTokenizer)
+    const canMutateInPlace = blockRulesTrusted
+      && this.tokenizeBlocks === MarkdownParserBase.prototype.tokenizeBlocks
 
-    // Parse inline content recursively, with one set of allowances for the
-    // document's custom inline tokens.
-    const document = createInlineDocument(tokenBudget, this.options.maxOutputLength)
-    const outerDocument = this.inlineDocument
-    this.inlineDocument = document
     let tokens: BlockToken[]
-    try {
-      tokens = this.inlineTokenizer.withDocument(document, () => this.processInlineTokens(blockTokens, references, tokenBudget))
-    } finally {
-      this.inlineDocument = outerDocument
+    if (!hasCustomInline && !this.inlineDocument && canMutateInPlace) {
+      tokens = this.processInlineTokensInPlace(blockTokens, references, tokenBudget)
+    } else {
+      // Parse inline content recursively, with one set of allowances for the
+      // document's custom inline tokens.
+      const document = createInlineDocument(tokenBudget, this.options.maxOutputLength)
+      const outerDocument = this.inlineDocument
+      this.inlineDocument = document
+      try {
+        tokens = this.inlineTokenizer.withDocument(document, () => (
+          canMutateInPlace
+            ? this.processInlineTokensInPlace(blockTokens, references, tokenBudget)
+            : this.processInlineTokens(blockTokens, references, tokenBudget)
+        ))
+      } finally {
+        this.inlineDocument = outerDocument
+      }
     }
 
     // Enforce the documented limit against the complete returned graph too.
@@ -321,21 +350,61 @@ export class MarkdownParserBase implements Parser {
 
   private collectReferenceDefinitions(
     tokens: BlockToken[],
-    references: Map<string, LinkReference>
-  ): void {
-    for (const token of tokens) {
+    references?: Map<string, LinkReference>
+  ): Map<string, LinkReference> | undefined {
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i]
       if (token.type === 'definition') {
         if (token.label.length > 999) continue
         const label = InlineTokenizerBase.normalizeReferenceLabel(token.label)
+        references ??= new Map<string, LinkReference>()
         if (!references.has(label)) {
           references.set(label, { href: token.href, title: token.title })
         }
       } else if (token.type === 'blockquote') {
-        this.collectReferenceDefinitions(token.tokens, references)
+        references = this.collectReferenceDefinitions(token.tokens, references)
       } else if (token.type === 'list') {
-        for (const item of token.items) this.collectReferenceDefinitions(item.tokens, references)
+        const items = token.items
+        for (let j = 0; j < items.length; j++) {
+          references = this.collectReferenceDefinitions(items[j].tokens, references)
+        }
       }
     }
+    return references
+  }
+
+  /** Populate inline tokens directly on freshly created block tokens (zero cloning). */
+  private processInlineTokensInPlace(
+    tokens: BlockToken[],
+    references: ReadonlyMap<string, LinkReference>,
+    tokenBudget?: TokenBudget
+  ): BlockToken[] {
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i]
+      if (token.type === 'paragraph' || token.type === 'heading') {
+        token.tokens = this.tokenizeInline(token.text, references, tokenBudget)
+      } else if (token.type === 'blockquote') {
+        this.processInlineTokensInPlace(token.tokens, references, tokenBudget)
+      } else if (token.type === 'list') {
+        const items = token.items
+        for (let j = 0; j < items.length; j++) {
+          this.processInlineTokensInPlace(items[j].tokens, references, tokenBudget)
+        }
+      } else if (token.type === 'table') {
+        const header = token.header
+        for (let j = 0; j < header.length; j++) {
+          header[j].tokens = this.tokenizeInline(header[j].text, references, tokenBudget)
+        }
+        const rows = token.rows
+        for (let r = 0; r < rows.length; r++) {
+          const row = rows[r]
+          for (let c = 0; c < row.length; c++) {
+            row[c].tokens = this.tokenizeInline(row[c].text, references, tokenBudget)
+          }
+        }
+      }
+    }
+    return tokens
   }
 
   /**

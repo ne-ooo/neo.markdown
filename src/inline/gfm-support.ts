@@ -2,8 +2,14 @@
 
 import type { InlineToken } from '../core/types.js'
 
-const AUTOLINK = /^((?:https?:\/\/|ftp:\/\/|www\.)[^\s<]+)/i
-const AUTOLINK_TRAILING_PUNCTUATION = new Set(['?', '!', '.', ',', ':', '*', '_', '~'])
+function isAutolinkTrailingPunct(c: number): boolean {
+  return c === 63 || c === 33 || c === 46 || c === 44 || c === 58 || c === 42 || c === 95 || c === 126
+}
+
+function isAutolinkWhitespace(c: number): boolean {
+  return c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11
+    || (c >= 0xa0 && (c === 0xa0 || c === 0x1680 || (c >= 0x2000 && c <= 0x200a) || c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000 || c === 0xfeff))
+}
 
 /**
  * An autolink without its trailing punctuation, scanned from the end: a
@@ -12,8 +18,8 @@ const AUTOLINK_TRAILING_PUNCTUATION = new Set(['?', '!', '.', ',', ':', '*', '_'
  */
 export function trimAutolinkPunctuation(text: string): string {
   let end = text.length
-  while (end > 0 && AUTOLINK_TRAILING_PUNCTUATION.has(text[end - 1]!)) end--
-  return text.slice(0, end)
+  while (end > 0 && isAutolinkTrailingPunct(text.charCodeAt(end - 1))) end--
+  return end === text.length ? text : text.slice(0, end)
 }
 
 type AutolinkResult = { token: InlineToken; raw: string }
@@ -118,29 +124,92 @@ export const gfmInlineSupport: GfmInlineSupport = {
   },
 
   tokenizeAutolink(source) {
-    const match = AUTOLINK.exec(source)
-    if (!match) return null
+    const len = source.length
+    if (len < 5) return null
+    const c0 = source.charCodeAt(0) | 32
+    let prefixLen = 0
+    let isWww = false
+    if (c0 === 104) { // http:// or https://
+      if (
+        len < 8
+        || (source.charCodeAt(1) | 32) !== 116
+        || (source.charCodeAt(2) | 32) !== 116
+        || (source.charCodeAt(3) | 32) !== 112
+      ) {
+        return null
+      }
+      const c4 = source.charCodeAt(4)
+      if (c4 === 58 && source.charCodeAt(5) === 47 && source.charCodeAt(6) === 47) {
+        prefixLen = 7
+      } else if (
+        len >= 9
+        && (c4 | 32) === 115
+        && source.charCodeAt(5) === 58
+        && source.charCodeAt(6) === 47
+        && source.charCodeAt(7) === 47
+      ) {
+        prefixLen = 8
+      } else {
+        return null
+      }
+    } else if (c0 === 119) { // www.
+      if (
+        (source.charCodeAt(1) | 32) !== 119
+        || (source.charCodeAt(2) | 32) !== 119
+        || source.charCodeAt(3) !== 46
+      ) {
+        return null
+      }
+      prefixLen = 4
+      isWww = true
+    } else if (c0 === 102) { // ftp://
+      if (
+        len < 7
+        || (source.charCodeAt(1) | 32) !== 116
+        || (source.charCodeAt(2) | 32) !== 112
+        || source.charCodeAt(3) !== 58
+        || source.charCodeAt(4) !== 47
+        || source.charCodeAt(5) !== 47
+      ) {
+        return null
+      }
+      prefixLen = 6
+    } else {
+      return null
+    }
 
-    let raw = trimAutolinkPunctuation(match[0])
+    let end = prefixLen
+    while (end < len) {
+      const c = source.charCodeAt(end)
+      if (c === 60 || isAutolinkWhitespace(c)) break
+      end++
+    }
+    if (end === prefixLen) return null
 
-    if (raw.endsWith(')')) {
+    while (end > 0 && isAutolinkTrailingPunct(source.charCodeAt(end - 1))) end--
+
+    if (end > 0 && source.charCodeAt(end - 1) === 41) { // ')'
       let open = 0
       let close = 0
-      for (const char of raw) {
-        if (char === '(') open++
-        if (char === ')') close++
+      for (let i = 0; i < end; i++) {
+        const c = source.charCodeAt(i)
+        if (c === 40) open++
+        else if (c === 41) close++
       }
-      while (close > open && raw.endsWith(')')) {
-        raw = raw.slice(0, -1)
+      while (close > open && end > 0 && source.charCodeAt(end - 1) === 41) {
+        end--
         close--
       }
     }
 
-    const entitySuffix = /&[a-z\d]+;$/i.exec(raw)
-    if (entitySuffix) raw = raw.slice(0, entitySuffix.index)
+    let raw = end === len ? source : source.slice(0, end)
+    if (raw.length > 0 && raw.charCodeAt(raw.length - 1) === 59) { // ';'
+      const entitySuffix = /&[a-z\d]+;$/i.exec(raw)
+      if (entitySuffix) raw = raw.slice(0, entitySuffix.index)
+    }
     if (!raw) return null
 
-    const href = /^www\./i.test(raw) ? `http://${raw}` : raw
+    const href = isWww && raw.length >= 4 && raw.charCodeAt(3) === 46 ? `http://${raw}` : raw
     return {
       token: {
         type: 'link',

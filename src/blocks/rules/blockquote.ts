@@ -1,6 +1,7 @@
 import { dependOnLine } from '../dependencies.js'
 import type { BlockRule } from '../../core/types.js'
-import { stripIndent } from '../whitespace.js'
+import { markBuiltinBlockRule } from '../../core/builtin-rules.js'
+import { isBlankRange, skipUpTo3Spaces, stripIndent } from '../whitespace.js'
 import { nestedDepth, ParagraphState } from '../container-state.js'
 import { LineSet } from '../line-set.js'
 
@@ -9,53 +10,60 @@ interface QuoteState {
   paragraph: ReturnType<ParagraphState['snapshot']>
 }
 
-export const blockquote: BlockRule = {
+function blockquotePrefixEnd(src: string, start = 0, end = src.length): number {
+  const pos = skipUpTo3Spaces(src, start, end)
+  return pos >= 0 && src.charCodeAt(pos) === 62 ? pos + 1 : -1 // '>'
+}
+
+export const blockquote: BlockRule = /* @__PURE__ */ markBuiltinBlockRule({
   name: 'blockquote',
   priority: 650,
-  starts: (src) => /^ {0,3}>/.test(src),
+  starts: (src) => blockquotePrefixEnd(src) >= 0,
   tokenize(src, _options, context) {
     if (context && context.depth >= context.maxNestingDepth) return null
-    if (!/^ {0,3}>/.test(src)) return null
+    if (blockquotePrefixEnd(src) < 0) return null
     const continuation = context?.continuation
     const previous = continuation?.previous as QuoteState | undefined
     const saved = previous?.kind === 'blockquote' ? previous : undefined
     const state = new ParagraphState(saved?.paragraph)
     const lines: string[] = saved?.lines.slice() ?? []
-    const lazy = new LineSet(saved?.lazy)
+    let lazy: LineSet | undefined = saved?.lazy.length ? new LineSet(saved.lazy) : undefined
     let length = saved?.length ?? 0
     let cursor = saved?.cursor ?? 0
     if (saved) continuation!.reused(cursor)
-    while (cursor < src.length) {
+    const srcLen = src.length
+    while (cursor < srcLen) {
       dependOnLine(src, cursor, context)
       const newline = src.indexOf('\n', cursor)
-      const next = newline < 0 ? src.length : newline + 1
-      const line = src.slice(cursor, newline < 0 ? next : newline)
-      const prefix = /^ {0,3}>/.exec(line)
+      const lineEnd = newline < 0 ? srcLen : newline
+      const next = newline < 0 ? srcLen : newline + 1
+      const prefixEnd = blockquotePrefixEnd(src, cursor, lineEnd)
       let content: string
-      if (prefix) {
-        content = stripIndent(line.slice(prefix[0].length), 1, prefix[0].length)
-        if (context?.isLazyLine?.(cursor)) lazy.add(length)
+      if (prefixEnd >= 0) {
+        content = stripIndent(src.slice(prefixEnd, lineEnd), 1, prefixEnd - cursor)
+        if (context?.isLazyLine?.(cursor)) (lazy ??= new LineSet()).add(length)
         else state.feed(content)
       } else {
-        if (!state.open || /^[ \t]*$/.test(line) || context?.interruptsParagraph(src.slice(cursor), 100)) break
-        content = line
-        lazy.add(length)
+        if (!state.open || isBlankRange(src, cursor, lineEnd) || context?.interruptsParagraph(src.slice(cursor), 100)) break
+        content = src.slice(cursor, lineEnd)
+        ;(lazy ??= new LineSet()).add(length)
       }
       lines.push(content)
       length += content.length + 1
       cursor = next
       if (continuation) {
         const end = cursor, count = lines.length, size = length, paragraph = state.snapshot()
+        const lazyRef = lazy
         continuation.retain(() => ({ kind: 'blockquote', cursor: end, length: size,
-          lines: lines.slice(0, count), lazy: lazy.below(size), paragraph } satisfies QuoteState))
+          lines: lines.slice(0, count), lazy: lazyRef ? lazyRef.below(size) : [], paragraph } satisfies QuoteState))
       }
     }
-    const raw = src.slice(0, cursor)
-    const content = lines.join('\n')
+    const raw = cursor === srcLen ? src : src.slice(0, cursor)
+    const content = lines.length === 1 ? lines[0] : lines.join('\n')
     // The lines aren't needed while the content is tokenized, unless a
     // continuation snapshot reads them.
     if (!continuation) lines.length = 0
     const tokens = context ? context.tokenize(content, nestedDepth(context, content), lazy) : []
     return { token: { type: 'blockquote', raw, tokens }, raw }
   },
-}
+})

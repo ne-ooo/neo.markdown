@@ -182,13 +182,22 @@ export class HtmlRenderer implements Renderer {
     const start = token.ordered && token.start !== undefined && token.start !== 1
       ? ` start="${token.start}"`
       : ''
+    const items = token.items
+    const itemCount = items.length
+    if (this.outputLimit === Infinity) {
+      let body = ''
+      for (let i = 0; i < itemCount; i++) {
+        body += this.listitem(items[i])
+      }
+      return `<${tag}${start}>\n${body}</${tag}>\n`
+    }
     // Each item is counted as it finishes, so a long list stops at the item
     // that passes the limit.
     const bodyAt = this.outputLength + `<${tag}${start}>\n`.length
     this.reach(bodyAt)
     let body = ''
-    for (const item of token.items) {
-      body += this.listitem(item)
+    for (let i = 0; i < itemCount; i++) {
+      body += this.listitem(items[i])
       this.reach(bodyAt + body.length)
     }
     return `<${tag}${start}>\n${body}</${tag}>\n`
@@ -205,33 +214,55 @@ export class HtmlRenderer implements Renderer {
       : ''
 
     // Phase 2: Render nested blocks in list items
-    if (token.tokens && token.tokens.length > 0) {
+    const children = token.tokens
+    if (children && children.length > 0) {
       // Check if this is a tight list item (no blank lines)
       const isTight = !token.loose
 
       // For tight lists with single paragraph, unwrap <p> tags
       if (
         isTight &&
-        token.tokens.length === 1 &&
-        token.tokens[0].type === 'paragraph'
+        children.length === 1 &&
+        children[0].type === 'paragraph'
       ) {
-        const para = token.tokens[0]
-        if (para.type === 'paragraph') {
-          const text = this.renderInline(para.tokens)
-          return `<li>${checkbox}${text}</li>\n`
-        }
+        const text = this.renderInline(children[0].tokens)
+        return `<li>${checkbox}${text}</li>\n`
       }
       // Loose list item or multiple blocks: keep <p> tags
-      const visible = token.tokens.filter(child => child.type !== 'definition')
-      const leading = visible.length && !(isTight && visible[0].type === 'paragraph') ? '\n' : ''
+      let hasDefinition = false
+      for (let i = 0; i < children.length; i++) {
+        if (children[i].type === 'definition') {
+          hasDefinition = true
+          break
+        }
+      }
+      const visible = hasDefinition
+        ? children.filter(child => child.type !== 'definition')
+        : children
+      const visibleLen = visible.length
+      const leading = visibleLen > 0 && !(isTight && visible[0].type === 'paragraph') ? '\n' : ''
+      if (this.outputLimit === Infinity) {
+        let content = ''
+        for (let index = 0; index < visibleLen; index++) {
+          const child = visible[index]
+          if (isTight && child.type === 'paragraph') {
+            content += this.renderInline(child.tokens)
+            if (index < visibleLen - 1) content += '\n'
+          } else {
+            content += this.renderBlockToken(child)
+          }
+        }
+        return `<li>${checkbox}${leading}${content}</li>\n`
+      }
       // Each child is counted as it finishes, as `renderBlock` does.
       const contentAt = this.outputLength + `<li>${checkbox}${leading}`.length
       this.reach(contentAt)
       let content = ''
-      for (const [index, child] of visible.entries()) {
+      for (let index = 0; index < visibleLen; index++) {
+        const child = visible[index]
         if (isTight && child.type === 'paragraph') {
           content += this.renderInline(child.tokens)
-          if (index < visible.length - 1) content += '\n'
+          if (index < visibleLen - 1) content += '\n'
         } else content += this.renderBlockToken(child)
         this.reach(contentAt + content.length)
       }
@@ -276,11 +307,19 @@ export class HtmlRenderer implements Renderer {
     header: boolean,
     rowAt: number,
   ): string {
+    const len = row.length
+    if (this.outputLimit === Infinity && this.tablerow === HtmlRenderer.prototype.tablerow) {
+      let cellsHtml = ''
+      for (let i = 0; i < len; i++) {
+        cellsHtml += this.tablecell(this.renderInline(row[i].tokens), align[i], header)
+      }
+      return `<tr>\n${cellsHtml}</tr>\n`
+    }
     const cells: string[] = []
     let length = 0
     this.reach(rowAt)
-    for (const [i, cell] of row.entries()) {
-      const html = this.tablecell(this.renderInline(cell.tokens), align[i], header)
+    for (let i = 0; i < len; i++) {
+      const html = this.tablecell(this.renderInline(row[i].tokens), align[i], header)
       cells.push(html)
       length += html.length
       this.reach(rowAt + length)
@@ -432,10 +471,17 @@ export class HtmlRenderer implements Renderer {
    * Render block tokens to HTML
    */
   renderBlock(tokens: BlockToken[]): string {
+    const len = tokens.length
     let html = ''
-    for (const token of tokens) {
+    if (this.outputLimit === Infinity) {
+      for (let i = 0; i < len; i++) {
+        html += this.renderBlockToken(tokens[i])
+      }
+      return html
+    }
+    for (let i = 0; i < len; i++) {
       const start = this.outputLength
-      html += this.counted(start, this.renderBlockToken(token))
+      html += this.counted(start, this.renderBlockToken(tokens[i]))
     }
     return html
   }
@@ -511,10 +557,20 @@ export class HtmlRenderer implements Renderer {
    * Render inline tokens to HTML
    */
   renderInline(tokens: InlineToken[]): string {
+    const len = tokens.length
+    if (len === 0) return ''
+    if (this.outputLimit === Infinity) {
+      if (len === 1) return this.renderInlineToken(tokens[0])
+      let html = ''
+      for (let i = 0; i < len; i++) {
+        html += this.renderInlineToken(tokens[i])
+      }
+      return html
+    }
     let html = ''
-    for (const token of tokens) {
+    for (let i = 0; i < len; i++) {
       const start = this.outputLength
-      html += this.counted(start, this.renderInlineToken(token))
+      html += this.counted(start, this.renderInlineToken(tokens[i]))
     }
     return html
   }
